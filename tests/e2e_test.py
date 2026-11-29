@@ -7,7 +7,10 @@
 3. 停读流卡住期间，另一路在同一连接上完整下载且 SHA-256 一致；
 4. 继续后沿原流收齐、校验一致；
 5. 取消一路（RST_STREAM）后缓冲/句柄释放，同一连接仍可开新流下载；
-6. Flask 页面与 API 可正常工作。
+6. 发送端攒批：新连接只下载 file-a 时，含制品 DATA 的套接字写入次数
+   不超过制品 DATA 帧数的一半，且每条连接已读未发峰值 <= 64 KiB；
+7. 联调页可查看当前连接的制品 DATA 帧数与含制品 DATA 的套接字写入次数；
+8. Flask 页面与 API 可正常工作。
 """
 from __future__ import annotations
 
@@ -154,7 +157,28 @@ def main() -> int:
               ns["consumed"] == manifest["file-b"]["size"])
         check("连接始终是同一条（connected=True）", mgr.status()["connected"])
 
-        print("\n[6] Flask 页面与 API 冒烟测试")
+        print("\n[6] 攒批与统计：新连接只下载 file-a，写入次数 ≤ 帧数的一半")
+        mgr.reset_demo()
+        snap = mgr.open_stream("file-a")
+        only_id = snap["stream_id"]
+        ok = wait_for(lambda: stream(mgr.status(), only_id)["status"] == "completed")
+        check("新连接单独下载 file-a 完成", ok)
+        only = stream(mgr.status(), only_id)
+        check("file-a SHA-256 校验一致", only["sha256_match"] is True)
+        stats = mgr.fetch_stats()
+        check("能取到当前连接的发送端统计", stats is not None)
+        if stats:
+            check("制品 DATA 帧数 ≥ 2",
+                  stats["data_frames"] >= 2, f"frames={stats['data_frames']}")
+            check("含制品 DATA 的写入次数 ≤ 帧数的一半",
+                  0 < stats["data_writes"] * 2 <= stats["data_frames"],
+                  f"writes={stats['data_writes']} frames={stats['data_frames']}")
+            check("已读未发峰值 ≤ 64 KiB",
+                  stats["read_unsent_peak"] <= 64 * 1024,
+                  f"peak={stats['read_unsent_peak']}")
+            check("统计上限字段为 64 KiB", stats["max_unsent"] == 64 * 1024)
+
+        print("\n[7] Flask 页面与 API 冒烟测试")
         os.environ.setdefault("H2DEMO_SENDER_HOST", "127.0.0.1")
         os.environ["H2DEMO_SENDER_PORT"] = str(PORT)
         os.environ["H2DEMO_DOWNLOAD_DIR"] = DOWNLOAD_DIR
@@ -183,6 +207,25 @@ def main() -> int:
         check("下载内容哈希正确",
               hashlib.sha256(r.data).hexdigest()
               == manifest["file-a"]["sha256"])
+
+        print("\n[8] Flask 侧统计：复位后只下载 file-a，页面可见帧数/写入次数")
+        r = client.post("/api/reset")
+        check("POST /api/reset 返回 200", r.status_code == 200)
+        r = client.post("/api/open", json={"file_name": "file-a"})
+        check("POST /api/open 返回 200", r.status_code == 200)
+        web_id = r.get_json()["stream_id"]
+        ok = wait_for(lambda: stream(web_mgr.status(), web_id)["status"] == "completed")
+        check("Flask 侧 file-a 下载完成", ok)
+        r = client.get("/api/status")
+        body = r.get_json()
+        ss = body.get("sender_stats")
+        check("status 含当前连接发送端统计", isinstance(ss, dict))
+        if ss:
+            check("统计含制品 DATA 帧数与写入次数字段",
+                  "data_frames" in ss and "data_writes" in ss)
+            check("Flask 侧写入次数 ≤ 帧数的一半",
+                  0 < ss["data_writes"] * 2 <= ss["data_frames"],
+                  f"writes={ss['data_writes']} frames={ss['data_frames']}")
 
     finally:
         sender.terminate()

@@ -2,6 +2,8 @@
 """帧级与压力验证：
 - 用一个极简 h2 帧解析器在 TCP 层抓包，确认所有 HEADERS/DATA/RST_STREAM
   都承载在同一条 TCP 连接上，且能观察到 WINDOW_UPDATE 的流控交互；
+- 新连接只下载 file-a：核对发送端统计中「含制品 DATA 的套接字写入次数」
+  不超过「制品 DATA 帧数」的一半，且已读未发峰值不超过 64 KiB；
 - 并发 4 路流、随机取消其中 2 路，验证连接始终存活、其余流完整收齐。
 """
 from __future__ import annotations
@@ -20,7 +22,11 @@ sys.path.insert(0, os.path.join(ROOT, "sender"))
 
 from h2.config import H2Configuration  # noqa: E402
 from h2.connection import H2Connection  # noqa: E402
-from h2.events import DataReceived, StreamEnded, StreamReset  # noqa: E402
+from h2.events import (  # noqa: E402
+    DataReceived,
+    StreamEnded,
+    StreamReset,
+)
 from h2.settings import SettingCodes  # noqa: E402
 
 PORT = 18097
@@ -149,6 +155,72 @@ def window_update_demo() -> None:
     print("    ✔ 接收端消费数据后正确归还连接级/流级窗口")
 
 
+def batching_demo(manifest: dict) -> None:
+    """新连接只下载 file-a：核对制品 DATA 帧数与含制品 DATA 的写入次数。"""
+    print("\n[C] 攒批验证：新连接只下载 file-a，读取发送端统计")
+    sock = socket.create_connection(("127.0.0.1", PORT))
+    conn = H2Connection(config=H2Configuration(client_side=True,
+                                               header_encoding="utf-8"))
+    conn.initiate_connection()
+    conn.update_settings({SettingCodes.INITIAL_WINDOW_SIZE: 65536})
+    conn.increment_flow_control_window(1024 * 1024 - 65535, None)
+    conn.send_headers(1, [
+        (":method", "GET"), (":path", "/files/file-a"),
+        (":scheme", "http"), (":authority", "s"),
+    ], end_stream=True)
+    sock.sendall(conn.data_to_send())
+
+    hasher = hashlib.sha256()
+    got = 0
+    stats: dict | None = None
+    stats_buf = bytearray()
+    file_done = stats_done = False
+    sock.settimeout(5)
+    try:
+        while not (file_done and stats_done):
+            chunk = sock.recv(65535)
+            if not chunk:
+                break
+            events = conn.receive_data(chunk)
+            for ev in events:
+                if isinstance(ev, DataReceived):
+                    conn.acknowledge_received_data(ev.flow_controlled_length,
+                                                   ev.stream_id)
+                    if ev.stream_id == 1:
+                        hasher.update(ev.data)
+                        got += len(ev.data)
+                    elif ev.stream_id == 3:
+                        stats_buf.extend(ev.data)
+                elif isinstance(ev, StreamEnded):
+                    if ev.stream_id == 1:
+                        file_done = True
+                        # 文件收齐后在同一连接上查询发送端统计
+                        conn.send_headers(3, [
+                            (":method", "GET"), (":path", "/__stats"),
+                            (":scheme", "http"), (":authority", "s"),
+                        ], end_stream=True)
+                    elif ev.stream_id == 3:
+                        stats = json.loads(bytes(stats_buf).decode("utf-8"))
+                        stats_done = True
+            sock.sendall(conn.data_to_send())
+    finally:
+        sock.close()
+
+    spec = manifest["files"]["file-a"]
+    assert got == spec["size"], f"file-a 字节数不符: {got}"
+    assert hasher.hexdigest() == spec["sha256"], "file-a SHA-256 不一致"
+    print(f"    file-a 收齐 {got} 字节，SHA-256 一致 ✔")
+    assert stats is not None, "未取到 /__stats 响应"
+    frames, writes = stats["data_frames"], stats["data_writes"]
+    print(f"    制品 DATA 帧数={frames}，含制品 DATA 的套接字写入次数={writes}，"
+          f"已读未发峰值={stats['read_unsent_peak']}/{stats['max_unsent']}")
+    assert frames >= 2, "帧数异常"
+    assert 0 < writes * 2 <= frames, \
+        f"写入次数应不超过帧数的一半: writes={writes} frames={frames}"
+    assert stats["read_unsent_peak"] <= 65536, "已读未发峰值超过 64 KiB"
+    print("    ✔ 写入次数 ≤ 帧数的一半，已读未发峰值 ≤ 64 KiB")
+
+
 def stress_demo(manifest: dict) -> None:
     print("\n[B] 压力验证：单连接 4 路并发，取消 2 路，其余 2 路完整收齐")
     sock = socket.create_connection(("127.0.0.1", PORT))
@@ -174,14 +246,24 @@ def stress_demo(manifest: dict) -> None:
 
     # 流 3、7 在收到首个 DATA 后立即 RST_STREAM
     rst_sent: set[int] = set()
+    stats: dict | None = None
+    stats_buf = bytearray()
+    stats_requested = False
     sock.settimeout(8)
-    while any(s["status"] == "open" for s in states.values()):
+    while any(s["status"] == "open" for s in states.values()) or stats is None:
         chunk = sock.recv(65535)
         if not chunk:
             break
         events = conn.receive_data(chunk)
         for ev in events:
             sid = getattr(ev, "stream_id", None)
+            if sid == 9:
+                if isinstance(ev, DataReceived):
+                    stats_buf.extend(ev.data)
+                    conn.acknowledge_received_data(ev.flow_controlled_length, sid)
+                elif isinstance(ev, StreamEnded):
+                    stats = json.loads(bytes(stats_buf).decode("utf-8"))
+                continue
             if sid not in states:
                 continue
             st = states[sid]
@@ -201,6 +283,14 @@ def stress_demo(manifest: dict) -> None:
             elif isinstance(ev, StreamReset):
                 if st["status"] == "open":
                     st["status"] = "reset-by-peer"
+        if not stats_requested and all(s["status"] != "open"
+                                       for s in states.values()):
+            # 全部流收尾后在同一连接上查询发送端统计
+            conn.send_headers(9, [
+                (":method", "GET"), (":path", "/__stats"),
+                (":scheme", "http"), (":authority", "s"),
+            ], end_stream=True)
+            stats_requested = True
         sock.sendall(conn.data_to_send())
     sock.close()
 
@@ -218,6 +308,13 @@ def stress_demo(manifest: dict) -> None:
                   f"{'✔' if size_ok and hash_ok else '✘'}")
             assert size_ok and hash_ok
     print("    ✔ 取消 2 路后同一连接上的另外 2 路全部完整、SHA-256 一致")
+    assert stats is not None, "压力场景下未取到 /__stats 响应"
+    frames, writes = stats["data_frames"], stats["data_writes"]
+    print(f"    本连接制品 DATA 帧数={frames}，含制品 DATA 的写入次数={writes}，"
+          f"已读未发峰值={stats['read_unsent_peak']}/{stats['max_unsent']}")
+    assert 0 < writes <= frames, "写入次数不应超过帧数"
+    assert stats["read_unsent_peak"] <= 65536, "已读未发峰值超过 64 KiB"
+    print("    ✔ 取消场景下统计合理，已读未发峰值 ≤ 64 KiB")
 
 
 def main() -> int:
@@ -241,6 +338,7 @@ def main() -> int:
             manifest = json.load(fh)
         raw_capture_demo()
         window_update_demo()
+        batching_demo(manifest)
         stress_demo(manifest)
         print("\n全部帧级/压力断言通过")
         return 0

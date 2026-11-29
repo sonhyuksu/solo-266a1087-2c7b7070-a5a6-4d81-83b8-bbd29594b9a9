@@ -16,13 +16,17 @@
    暂停流收满 64 KiB 后流窗口耗尽为 0，发送端在该流上阻塞。
 4. 停读一路期间，**运维仍可在同一条连接上把另一份文件完整下载**
    （连接级窗口独立于流窗口，多路互不阻塞）。
-5. 发送端按 **连接级窗口与流级窗口的最小值**限量读文件、发 DATA，
-   绝不窗口外预读；窗口不足时线程挂起等 `WINDOW_UPDATE`。
+5. 发送端按 **连接级窗口与流级窗口的最小值**限量读文件；读到的正文先进入
+   **连接级发送队列**攒批，**一次套接字写入可携带多帧制品 DATA**，
+   且每条连接**已读未发的制品正文合计不超过 64 KiB**；
+   窗口只够发一部分时先发出可发送的部分，让对端继续归还窗口。
 6. 「继续」沿**原流**消费缓冲、收齐剩余 DATA，做整文件 SHA-256 校验；
-   「取消」对该流发 `RST_STREAM`，释放缓冲与文件句柄，**连接保持可用**，
-   可立即在同一连接上开新流下载。
+   「取消」对该流发 `RST_STREAM`，发送端**丢弃该流尚未交给套接字的正文**、
+   释放缓冲与文件句柄，**连接保持可用**，可立即在同一连接上开新流下载。
 7. 页面实时显示每路流的**已消费字节、待消费（缓冲）字节、接收窗口余量和
-   SHA-256 校验结果**，并提供已完成文件的下载入口。
+   SHA-256 校验结果**，以及当前连接的**制品 DATA 帧数**与
+   **含制品 DATA 的套接字写入次数**（经同连接上的 `/__stats` 流查询），
+   并提供已完成文件的下载入口。
 
 ## 目录结构
 
@@ -33,16 +37,16 @@
 │   ├── Dockerfile
 │   ├── requirements.txt      # h2
 │   ├── generate_files.py     # 生成两份 >64KiB 文件 + manifest.json
-│   └── h2_server.py          # h2c 发送端：连接/流双窗口限量发送
+│   └── h2_server.py          # h2c 发送端：双窗口限量读盘、连接级攒批发送、/__stats 统计
 ├── receiver/
 │   ├── Dockerfile
 │   ├── requirements.txt      # flask + h2
-│   ├── h2_client.py          # h2c 接收端：单连接多流、64KiB/流缓冲、暂停/继续/取消
+│   ├── h2_client.py          # h2c 接收端：单连接多流、64KiB/流缓冲、暂停/继续/取消、统计查询
 │   ├── app.py                # Flask 联调页与 JSON API
-│   └── templates/index.html  # 状态面板（自动 1s 轮询）
+│   └── templates/index.html  # 状态面板（自动 1s 轮询，含帧数/写入次数统计）
 └── tests/
-    ├── e2e_test.py           # 36 项端到端断言
-    └── frame_stress_test.py  # 帧级单连接验证 + 4 路并发/取消压力测试
+    ├── e2e_test.py           # 49 项端到端断言
+    └── frame_stress_test.py  # 帧级单连接验证 + 攒批统计 + 4 路并发/取消压力测试
 ```
 
 ## 用 docker compose 启动
@@ -85,10 +89,10 @@ python receiver/app.py
 ## 运行测试
 
 ```bash
-# 端到端（自动起停发送端，含 Flask API 冒烟，36 项断言）
+# 端到端（自动起停发送端，含 Flask API 冒烟与攒批统计，49 项断言）
 python tests/e2e_test.py
 
-# 帧级抓包 + 4 路并发取消压力测试
+# 帧级抓包 + 攒批统计 + 4 路并发取消压力测试
 python tests/frame_stress_test.py
 ```
 
@@ -101,8 +105,13 @@ python tests/frame_stress_test.py
 | `POST` | `/api/cancel/<stream_id>` | RST_STREAM 取消，释放缓冲/句柄，连接保持 |
 | `POST` | `/api/open` | body `{"file_name":"file-a"}`，同连接新开一路 |
 | `POST` | `/api/reset` | 关闭连接、清空所有流，下次启动重新建连 |
-| `GET` | `/api/status` | 全部流的消费/缓冲/窗口/哈希状态与事件日志 |
+| `GET` | `/api/status` | 全部流状态 + 当前连接的发送端统计（`sender_stats`）与事件日志 |
 | `GET` | `/download/<stream_id>` | 下载该流落盘的完整文件 |
+
+另外，发送端在同一条 h2 连接上提供 `GET /__stats`：返回本连接累计的
+`data_frames`（制品 DATA 帧数）、`data_writes`（含制品 DATA 的套接字写入次数）、
+`read_unsent` / `read_unsent_peak` / `max_unsent`（已读未发正文及其峰值与上限）。
+接收端的 `/api/status` 会在当前连接上查询并随页面展示。
 
 ## 关键设计说明
 
@@ -113,10 +122,27 @@ python tests/frame_stress_test.py
   否则两路会互相挤占配额；单路 64 KiB 的约束仍完全由流窗口保证。
 - **发送端双窗口取 min**：每轮先读
   `outbound_flow_control_window`（连接级）与 `local_flow_control_window(id)`（流级），
-  按二者最小值决定本次 `read()` 与 `send_data()` 的块大小，窗口为 0 时
-  释放锁、等待 `WindowUpdated` 事件唤醒。
+  按二者最小值决定本次 `read()` 的块大小，窗口为 0 时释放锁、
+  等待 `WindowUpdated` 事件唤醒。
+- **攒批发送（一次写入多帧）**：发送线程读到的正文不直接写套接字，而是进入
+  连接级发送队列；攒满 64 KiB 或文件读完时，才把队列里的正文逐块
+  `send_data` 并**一次 `sendall` 写出多帧**。新连接只下载一份 file-a 时，
+  含制品 DATA 的套接字写入次数不超过制品 DATA 帧数的一半（测试断言）。
+- **已读未发 ≤ 64 KiB 怎么保证**：每条连接维护 `read_unsent` 计数，
+  读盘前先按「窗口 + 剩余攒批额度」预留额度（读盘在锁外进行，
+  收帧线程此时仍可处理 `WINDOW_UPDATE` 与 `RST_STREAM`），
+  队列与在途读盘的合计被硬性限制在 64 KiB 以内。
+- **窗口只够发一部分**：flush 时按当前双窗口逐块发送，窗口不足一块时
+  把该块拆成两帧、先发可发的部分，剩余留在队列等 `WINDOW_UPDATE`，
+  让对端持续收到正文并归还窗口。
+- **取消的释放语义**：发送端收到 `RST_STREAM` 后，先把该流在发送队列里
+  尚未交给套接字的正文丢弃（不计入窗口、不占内存），再停止该流线程、
+  关闭文件句柄；接收端清空 `bytearray` 缓冲、关闭落盘句柄，
+  连接与其余流不受影响，其余流照常下载并核对 SHA-256。
+- **统计口径**：`data_frames` 统计每次为 `/files/...` 流调用 `send_data`
+  产生的 DATA 帧（一帧一计）；`data_writes` 统计含有至少一帧制品 DATA 的
+  套接字写入（一次攒批 flush 计一次）。`/__stats` 响应本身与控制帧
+  （HEADERS/WINDOW_UPDATE 等）均不计入。
 - **窗口读数口径**：接收端页面的「流接收窗口余量」读取 h2 流对象的
   `inbound_flow_control_window`（接收视角）；注意 h2 的
   `local_flow_control_window()` 是发送视角的出站窗口，二者含义不同。
-- **取消的释放语义**：发送端收到 `RST_STREAM` 后停止该流线程、关闭文件句柄；
-  接收端清空 `bytearray` 缓冲、关闭落盘句柄，连接与其余流不受影响。

@@ -72,6 +72,7 @@
 <div class="sub">
   两份内置文件均 &gt; 64 KiB；接收端每路最多暂存 64 KiB 未消费正文。
   file-b 从暂停状态启动，流窗口耗尽后 file-a 仍沿同一连接下载完毕。
+  发送端攒批发送：一次套接字写入可携带多帧制品 DATA，每条连接已读未发不超过 64 KiB。
 </div>
 
 <div class="toolbar">
@@ -82,7 +83,10 @@
 </div>
 
 <div class="conn"><span id="conn-dot" class="dot"></span><span id="conn-text">未连接</span>
-  <span style="color:var(--muted)">| 连接级接收窗口余量：<b id="conn-window">-</b></span></div>
+  <span style="color:var(--muted)">| 连接级接收窗口余量：<b id="conn-window">-</b></span>
+  <span style="color:var(--muted)">| 制品 DATA 帧数：<b id="stat-frames">-</b></span>
+  <span style="color:var(--muted)">| 含制品 DATA 的套接字写入：<b id="stat-writes">-</b></span>
+  <span style="color:var(--muted)">| 发送端已读未发：<b id="stat-unsent">-</b></span></div>
 <div id="err" class="errbox"></div>
 
 <div class="grid" id="streams"></div>
@@ -163,6 +167,12 @@ async function poll() {
   $('conn-text').textContent = st.connected ? 'h2 连接已建立（单条 TCP 连接复用所有流）' : '连接未建立';
   $('conn-window').textContent = st.connection_inbound_window === null
       ? '-' : fmt(st.connection_inbound_window) + ' 字节';
+  const ss = st.sender_stats;
+  $('stat-frames').textContent = ss ? fmt(ss.data_frames) : '-';
+  $('stat-writes').textContent = ss ? fmt(ss.data_writes) : '-';
+  $('stat-unsent').textContent = ss
+      ? fmt(ss.read_unsent) + ' / ' + fmt(ss.max_unsent) + ' 字节（峰值 ' + fmt(ss.read_unsent_peak) + '）'
+      : '-';
   if (st.connect_error) $('err').textContent = st.connect_error;
   $('streams').innerHTML = st.streams.map(renderStream).join('')
       || '<div class="hint">点击「启动演示」开始。</div>';

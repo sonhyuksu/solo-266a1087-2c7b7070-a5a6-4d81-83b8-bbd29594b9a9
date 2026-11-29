@@ -8,11 +8,14 @@
 - 一路流从暂停状态开始：DATA 只进缓冲、不写盘、不回 WINDOW_UPDATE，
   流窗口耗尽后发送端在该流上阻塞，但连接与其它流不受影响；
 - 「继续」沿原流消费缓冲并补齐后续 DATA，最终做整文件 SHA-256 校验；
-- 「取消」对该流发 RST_STREAM，释放缓冲与文件句柄，连接仍可开新流下载。
+- 「取消」对该流发 RST_STREAM，释放缓冲与文件句柄，连接仍可开新流下载；
+- 可随时在当前连接上向发送端查询统计（GET /__stats）：本连接已发送的
+  制品 DATA 帧数与含制品 DATA 的套接字写入次数。
 """
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import socket
@@ -42,6 +45,8 @@ MAX_BUFFERED = 64 * 1024
 CONNECTION_WINDOW = 1024 * 1024
 # 演示用的两份文件
 DEMO_FILES = ("file-a", "file-b")
+# 发送端统计查询入口（与文件下载复用同一条 h2 连接）
+STATS_PATH = "/__stats"
 
 
 @dataclass
@@ -100,6 +105,9 @@ class H2ClientManager:
         self._connect_error: str | None = None
         self._log: list[str] = []
         self._demo_started = False
+        # 统计查询流：stream_id -> {"buf", "event", "result"}
+        self._stats_streams: dict[int, dict] = {}
+        self._last_stats: dict | None = None
 
     # ------------------------------------------------------------------ 日志
     def _note(self, msg: str) -> None:
@@ -188,12 +196,12 @@ class H2ClientManager:
         """在同一条连接上开两路：file-a 自动消费，file-b 暂停启动。"""
         with self._lock:
             if self._demo_started:
-                return self.status()
+                return self._status_locked()
             self._ensure_connection()
             self._open_stream_locked(DEMO_FILES[0], paused=False)
             self._open_stream_locked(DEMO_FILES[1], paused=True)
             self._demo_started = True
-            return self.status()
+            return self._status_locked()
 
     def open_stream(self, file_name: str) -> dict:
         """取消后验证连接仍可用：在同一连接上再开一路新流。"""
@@ -215,7 +223,7 @@ class H2ClientManager:
             if state is None:
                 raise KeyError(stream_id)
             if not state.paused:
-                return self.status()
+                return self._status_locked()
             state.paused = False
             state.output_path = os.path.join(
                 self._download_dir, f"stream-{stream_id}-{state.file_name}"
@@ -227,7 +235,7 @@ class H2ClientManager:
             # 暂停期间对端可能已经发完 END_STREAM，直接收尾
             if state.ended and state.status == "open":
                 self._finalize_locked(state)
-            return self.status()
+            return self._status_locked()
 
     def cancel(self, stream_id: int) -> dict:
         """取消一路流：RST_STREAM + 释放缓冲和文件句柄，连接保持。"""
@@ -237,7 +245,7 @@ class H2ClientManager:
                 raise KeyError(stream_id)
             if state.status != "open":
                 # 已完成或已取消的流不能再取消
-                return self.status()
+                return self._status_locked()
             try:
                 self._conn.reset_stream(stream_id, error_code=ErrorCodes.CANCEL)
                 self._flush_locked()
@@ -246,7 +254,7 @@ class H2ClientManager:
             self._release_stream_locked(state, canceled=True)
             self._note(f"流 {stream_id} 已取消：RST_STREAM 已发送，缓冲/句柄已释放，"
                        f"连接保持可用")
-            return self.status()
+            return self._status_locked()
 
     def reset_demo(self) -> dict:
         """彻底复位：关连接、释放所有流，下一次 start_demo 会新建连接。"""
@@ -255,7 +263,49 @@ class H2ClientManager:
             self._streams.clear()
             self._demo_started = False
             self._note("演示已复位")
-            return self.status()
+            return self._status_locked()
+
+    # ------------------------------------------------------------------ 统计
+    def fetch_stats(self, timeout: float = 2.0) -> dict | None:
+        """在当前 h2 连接上向发送端查询统计（同连接新开一路 /__stats）。
+
+        返回当前连接的制品 DATA 帧数、含制品 DATA 的套接字写入次数等；
+        未连接返回 None，超时/失败时回退到本连接最近一次成功的结果。
+        """
+        with self._lock:
+            if not self._connected or self._conn is None:
+                return None
+            stream_id = self._next_stream_id
+            self._next_stream_id += 2
+            entry = {"buf": bytearray(), "event": threading.Event(),
+                     "result": None}
+            self._stats_streams[stream_id] = entry
+            try:
+                self._conn.send_headers(
+                    stream_id,
+                    [
+                        (":method", "GET"),
+                        (":path", STATS_PATH),
+                        (":scheme", "http"),
+                        (":authority", f"{self._host}:{self._port}"),
+                    ],
+                    end_stream=True,
+                )
+                self._flush_locked()
+            except Exception as exc:
+                self._stats_streams.pop(stream_id, None)
+                self._note(f"查询发送端统计失败: {exc}")
+                return self._last_stats
+        # 锁外等待响应：读帧线程需要拿锁投递统计流的数据
+        entry["event"].wait(timeout)
+        with self._lock:
+            self._stats_streams.pop(stream_id, None)
+            result = entry["result"]
+            if result is None:
+                self._note("查询发送端统计超时")
+                return self._last_stats
+            self._last_stats = result
+            return result
 
     def _release_stream_locked(self, state: StreamState, canceled: bool) -> None:
         if state._fh is not None:
@@ -282,6 +332,11 @@ class H2ClientManager:
                 pass
         self._sock = None
         self._conn = None
+        # 连接已不属于当前会话：唤醒统计等待者，统计随连接一起失效
+        for entry in self._stats_streams.values():
+            entry["event"].set()
+        self._stats_streams.clear()
+        self._last_stats = None
         self._wakeup.set()
 
     # ------------------------------------------------------------------ 消费
@@ -364,6 +419,8 @@ class H2ClientManager:
 
     def _handle_event_locked(self, event) -> None:
         if isinstance(event, ResponseReceived):
+            if event.stream_id in self._stats_streams:
+                return  # 统计流的响应头无需记录
             headers = {k: v for k, v in event.headers}
             state = self._streams.get(event.stream_id)
             if state is None:
@@ -377,6 +434,14 @@ class H2ClientManager:
             self._note(f"流 {event.stream_id} 收到响应头 :status={status} "
                        f"大小={state.total}")
         elif isinstance(event, DataReceived):
+            stats_entry = self._stats_streams.get(event.stream_id)
+            if stats_entry is not None:
+                # 统计流：正文入缓冲并归还窗口，等 END_STREAM 时解析
+                stats_entry["buf"].extend(event.data)
+                self._conn.acknowledge_received_data(
+                    event.flow_controlled_length, event.stream_id
+                )
+                return
             state = self._streams.get(event.stream_id)
             if state is None or state.status in ("canceled",):
                 return
@@ -396,6 +461,16 @@ class H2ClientManager:
                     event.flow_controlled_length, event.stream_id
                 )
         elif isinstance(event, StreamEnded):
+            stats_entry = self._stats_streams.get(event.stream_id)
+            if stats_entry is not None:
+                try:
+                    stats_entry["result"] = json.loads(
+                        bytes(stats_entry["buf"]).decode("utf-8")
+                    )
+                except ValueError:
+                    stats_entry["result"] = None
+                stats_entry["event"].set()
+                return
             state = self._streams.get(event.stream_id)
             if state is None or state.status == "canceled":
                 return
@@ -407,6 +482,10 @@ class H2ClientManager:
                 return
             self._finalize_locked(state)
         elif isinstance(event, StreamReset):
+            stats_entry = self._stats_streams.pop(event.stream_id, None)
+            if stats_entry is not None:
+                stats_entry["event"].set()
+                return
             state = self._streams.get(event.stream_id)
             if state is not None and state.status != "canceled":
                 self._release_stream_locked(state, canceled=True)
@@ -436,20 +515,29 @@ class H2ClientManager:
 
     # ------------------------------------------------------------------ 状态
     def status(self) -> dict:
+        """供页面轮询：先在当前连接上取发送端统计，再汇总本地状态。"""
+        stats = self.fetch_stats()
         with self._lock:
-            streams = []
-            for state in self._streams.values():
-                window = self._stream_inbound_window_locked(state)
-                streams.append(state.snapshot(window))
-            return {
-                "connected": self._connected,
-                "connect_error": self._connect_error,
-                "demo_started": self._demo_started,
-                "max_buffered_per_stream": MAX_BUFFERED,
-                "connection_inbound_window": (
-                    self._conn.inbound_flow_control_window
-                    if self._conn is not None else None
-                ),
-                "streams": streams,
-                "logs": list(self._log),
-            }
+            return self._status_locked(stats)
+
+    def _status_locked(self, stats: dict | None = None) -> dict:
+        """持锁调用：不触发统计查询（避免与读帧线程互相等待）。"""
+        if stats is None:
+            stats = self._last_stats
+        streams = []
+        for state in self._streams.values():
+            window = self._stream_inbound_window_locked(state)
+            streams.append(state.snapshot(window))
+        return {
+            "connected": self._connected,
+            "connect_error": self._connect_error,
+            "demo_started": self._demo_started,
+            "max_buffered_per_stream": MAX_BUFFERED,
+            "connection_inbound_window": (
+                self._conn.inbound_flow_control_window
+                if self._conn is not None else None
+            ),
+            "sender_stats": stats,
+            "streams": streams,
+            "logs": list(self._log),
+        }
