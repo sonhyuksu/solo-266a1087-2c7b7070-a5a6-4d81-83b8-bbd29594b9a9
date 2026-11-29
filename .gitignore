@@ -1,0 +1,8 @@
+.venv/
+.pylib/
+__pycache__/
+*.pyc
+tests/_data/
+tests/_data2/
+tests/_downloads/
+*.log

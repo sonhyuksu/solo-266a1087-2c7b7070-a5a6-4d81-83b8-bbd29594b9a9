@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HTTP/2 单连接多路复用 · 流控联调台</title>
+<style>
+  :root {
+    --bg: #0f172a; --panel: #1e293b; --line: #334155;
+    --txt: #e2e8f0; --muted: #94a3b8; --ok: #34d399;
+    --warn: #fbbf24; --err: #f87171; --info: #60a5fa;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 24px; background: var(--bg); color: var(--txt);
+    font: 14px/1.6 -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  .sub { color: var(--muted); margin-bottom: 20px; }
+  .toolbar { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 18px; }
+  button {
+    background: #2563eb; color: #fff; border: 0; border-radius: 8px;
+    padding: 8px 16px; font-size: 14px; cursor: pointer;
+  }
+  button:hover { filter: brightness(1.15); }
+  button.secondary { background: #475569; }
+  button.danger { background: #b91c1c; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  .conn {
+    display: inline-flex; align-items: center; gap: 8px;
+    background: var(--panel); border: 1px solid var(--line);
+    padding: 6px 12px; border-radius: 999px; margin-bottom: 16px;
+  }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--err); }
+  .dot.on { background: var(--ok); }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 16px; }
+  .card {
+    background: var(--panel); border: 1px solid var(--line);
+    border-radius: 12px; padding: 16px;
+  }
+  .card h3 { margin: 0 0 10px; font-size: 15px; display: flex; justify-content: space-between; }
+  .badge {
+    font-size: 12px; padding: 2px 10px; border-radius: 999px; font-weight: 600;
+  }
+  .badge.open { background: #1d4ed8; }
+  .badge.completed { background: #065f46; color: var(--ok); }
+  .badge.canceled { background: #7f1d1d; color: var(--err); }
+  .badge.failed { background: #7f1d1d; color: var(--err); }
+  .badge.paused { background: #92400e; color: var(--warn); }
+  .kv { display: grid; grid-template-columns: 130px 1fr; gap: 4px 10px; margin: 8px 0; }
+  .kv .k { color: var(--muted); }
+  .bar { height: 8px; background: #0f172a; border-radius: 4px; overflow: hidden; margin: 6px 0 12px; }
+  .bar > i { display: block; height: 100%; background: var(--info); }
+  .bar.buf > i { background: var(--warn); }
+  .hash { font-family: ui-monospace, monospace; font-size: 12px; word-break: break-all; }
+  .hash.ok { color: var(--ok); } .hash.bad { color: var(--err); }
+  .actions { display: flex; gap: 8px; margin-top: 12px; flex-wrap: wrap; }
+  .logpanel {
+    margin-top: 18px; background: var(--panel); border: 1px solid var(--line);
+    border-radius: 12px; padding: 14px;
+  }
+  .logpanel pre {
+    margin: 0; max-height: 260px; overflow: auto; font-size: 12px;
+    font-family: ui-monospace, monospace; color: var(--muted);
+  }
+  .errbox { color: var(--err); margin: 8px 0; }
+  .hint { color: var(--muted); font-size: 12px; margin-top: 8px; }
+</style>
+</head>
+<body>
+<h1>HTTP/2 单连接多路复用 · 流控联调台</h1>
+<div class="sub">
+  两份内置文件均 &gt; 64 KiB；接收端每路最多暂存 64 KiB 未消费正文。
+  file-b 从暂停状态启动，流窗口耗尽后 file-a 仍沿同一连接下载完毕。
+</div>
+
+<div class="toolbar">
+  <button id="btn-start">启动演示（同一连接开两路）</button>
+  <button id="btn-reset" class="secondary">复位（关闭连接重来）</button>
+  <button id="btn-open-a" class="secondary">同连接新开 file-a 流</button>
+  <button id="btn-open-b" class="secondary">同连接新开 file-b 流</button>
+</div>
+
+<div class="conn"><span id="conn-dot" class="dot"></span><span id="conn-text">未连接</span>
+  <span style="color:var(--muted)">| 连接级接收窗口余量：<b id="conn-window">-</b></span></div>
+<div id="err" class="errbox"></div>
+
+<div class="grid" id="streams"></div>
+
+<div class="logpanel">
+  <h3 style="margin:0 0 8px">事件日志</h3>
+  <pre id="logs"></pre>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const fmt = (n) => (n === null || n === undefined) ? '-' : n.toLocaleString('en-US');
+
+async function call(url, body) {
+  $('err').textContent = '';
+  const opt = body ? {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body||{})}
+                   : {method:'POST'};
+  const r = await fetch(url, opt);
+  const data = await r.json();
+  if (!r.ok) { $('err').textContent = data.error || ('HTTP ' + r.status); }
+  return data;
+}
+
+function pct(part, total) {
+  if (!total) return 0;
+  return Math.min(100, (part / total) * 100).toFixed(1);
+}
+
+function renderStream(s) {
+  const pausedBadge = s.paused && s.status === 'open'
+      ? '<span class="badge paused">暂停中</span>' : '';
+  const winTotal = s.max_buffered;
+  const winUsed = s.max_buffered - s.receiver_window_remaining;
+  let hashHtml = '-';
+  if (s.status === 'completed') {
+    hashHtml = s.sha256_match
+      ? `<span class="hash ok">✔ SHA-256 校验一致</span><div class="hash">${s.expected_sha256}</div>`
+      : `<span class="hash bad">✘ SHA-256 校验不一致</span><div class="hash">期望: ${s.expected_sha256 || '-'}</div>`;
+  } else if (s.expected_sha256) {
+    hashHtml = `<span class="hash">待校验 …</span>`;
+  }
+  const canResume = s.paused && s.status === 'open';
+  const canCancel = s.status === 'open';
+  const canDownload = s.status === 'completed';
+  return `
+  <div class="card">
+    <h3>流 #${s.stream_id} · ${s.file_name}
+      <span>${pausedBadge}<span class="badge ${s.status}">${
+        {open:'进行中', completed:'已完成', canceled:'已取消', failed:'失败'}[s.status] || s.status
+      }</span></span>
+    </h3>
+    <div class="kv">
+      <span class="k">已消费字节</span><b>${fmt(s.consumed)}${s.total ? ' / ' + fmt(s.total) : ''}</b>
+      <span class="k">待消费(缓冲)</span><b>${fmt(s.buffered)} / ${fmt(s.max_buffered)} 字节</b>
+      <span class="k">流接收窗口余量</span><b>${fmt(s.receiver_window_remaining)} 字节</b>
+    </div>
+    <div class="bar" title="消费进度"><i style="width:${pct(s.consumed, s.total)}%"></i></div>
+    <div class="bar buf" title="未消费缓冲占 64KiB 上限的比例">
+      <i style="width:${pct(s.buffered, s.max_buffered)}%"></i>
+    </div>
+    <div class="k" style="color:var(--muted)">SHA-256：</div>${hashHtml}
+    ${s.error ? `<div class="errbox">${s.error}</div>` : ''}
+    <div class="actions">
+      <button ${canResume ? '' : 'disabled'} onclick="act('/api/resume/${s.stream_id}')">继续（沿原流收齐）</button>
+      <button class="danger" ${canCancel ? '' : 'disabled'} onclick="act('/api/cancel/${s.stream_id}')">取消（RST_STREAM）</button>
+      <button class="secondary" ${canDownload ? '' : 'disabled'}
+        onclick="window.location='/download/${s.stream_id}'">下载本地文件</button>
+    </div>
+  </div>`;
+}
+
+async function act(url) { await call(url); await poll(); }
+
+async function poll() {
+  const r = await fetch('/api/status');
+  const st = await r.json();
+  $('conn-dot').className = 'dot' + (st.connected ? ' on' : '');
+  $('conn-text').textContent = st.connected ? 'h2 连接已建立（单条 TCP 连接复用所有流）' : '连接未建立';
+  $('conn-window').textContent = st.connection_inbound_window === null
+      ? '-' : fmt(st.connection_inbound_window) + ' 字节';
+  if (st.connect_error) $('err').textContent = st.connect_error;
+  $('streams').innerHTML = st.streams.map(renderStream).join('')
+      || '<div class="hint">点击「启动演示」开始。</div>';
+  $('logs').textContent = st.logs.slice().reverse().join('\n');
+}
+
+$('btn-start').onclick = async () => { await call('/api/start'); await poll(); };
+$('btn-reset').onclick = async () => { await call('/api/reset'); await poll(); };
+$('btn-open-a').onclick = async () => { await call('/api/open', {file_name:'file-a'}); await poll(); };
+$('btn-open-b').onclick = async () => { await call('/api/open', {file_name:'file-b'}); await poll(); };
+poll();
+setInterval(poll, 1000);
+</script>
+</body>
+</html>

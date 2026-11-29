@@ -1,0 +1,22 @@
+services:
+  sender:
+    build: ./sender
+    container_name: h2demo-sender
+    environment:
+      H2DEMO_LOG_LEVEL: INFO
+    expose:
+      - "8080"
+    restart: unless-stopped
+
+  receiver:
+    build: ./receiver
+    container_name: h2demo-receiver
+    depends_on:
+      - sender
+    environment:
+      H2DEMO_SENDER_HOST: sender
+      H2DEMO_SENDER_PORT: "8080"
+      H2DEMO_LOG_LEVEL: INFO
+    ports:
+      - "5000:5000"
+    restart: unless-stopped
